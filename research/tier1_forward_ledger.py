@@ -56,6 +56,8 @@ def _validate_schema_compatible_config(
 def _load_archive_rows(archive: Path, strategy: str) -> tuple[dict, dict, list[dict]]:
     with zipfile.ZipFile(archive) as bundle:
         manifest = json.loads(bundle.read("tier1_manifest.json"))
+        if (manifest.get("research_integrity") or {}).get("forward_ledger_eligible") is False:
+            raise ValueError("research-only historical archive cannot feed a frozen forward ledger")
         daily = list(csv.DictReader(io.TextIOWrapper(bundle.open("tier1_daily.csv"), encoding="utf-8")))
     config = dict(manifest["config"])
     rows = [r for r in daily if r["strategy"] == strategy and float(r["cost_bps"]) == float(config["primary_cost_bps"])]

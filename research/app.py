@@ -37,6 +37,7 @@ from research.job_queue import (
 )
 from research.runtime_io import cgroup_memory_snapshot, drop_file_cache, write_json_atomic
 from research.prospective_shadow_coordinator import ProspectiveShadowCoordinator
+from research.tier1_research_integrity import validate_guarded_job
 
 
 PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
@@ -1004,6 +1005,10 @@ def _recover_interrupted_job() -> None:
 
 @app.post("/api/jobs", status_code=202, dependencies=[Depends(require_token), Depends(require_coordinator_ready)])
 async def submit_job(job: dict) -> dict:
+    try:
+        validate_guarded_job(job)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     job_id = _safe_name(str(job.get("job_id") or ""))
     bars_csv = _safe_name(str(job.get("bars_csv") or ""), ".csv")
     security_master_csv=_safe_name(str(job["security_master_csv"]),".csv") if job.get("security_master_csv") else None

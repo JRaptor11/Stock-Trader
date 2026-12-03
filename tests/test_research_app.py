@@ -180,6 +180,27 @@ class AuditRecoveryTests(unittest.TestCase):
 class ResearchAppTests(unittest.TestCase):
     token = "test-research-token-at-least-24-characters"
 
+    def test_guarded_job_missing_basis_is_rejected_before_dataset_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {
+                "SERVICE_MODE": "historical_research",
+                "BROKER_EXECUTION_ENABLED": "false",
+                "RESEARCH_API_TOKEN": self.token,
+                "RESEARCH_DATA_DIR": str(root / "data"),
+                "RESEARCH_JOB_DIR": str(root / "jobs"),
+                "RESEARCH_RESULTS_DIR": str(root / "results"),
+            }
+            with patch.dict(os.environ, env, clear=False), TestClient(app) as client:
+                response = client.post(
+                    "/api/jobs", headers={"Authorization": f"Bearer {self.token}"},
+                    json={"job_id": "guard-rejection", "engine": "tier1_etf_daily_guarded_v1",
+                          "bars_csv": "unavailable.csv", "dataset_sha256": {"bars_csv": "f" * 64}},
+                )
+                self.assertEqual(400, response.status_code)
+                self.assertIn("price_basis", response.json()["detail"])
+                self.assertFalse((root / "jobs" / "guard-rejection.json").exists())
+
     def _bars(self) -> bytes:
         stream = io.StringIO()
         fields = ["timestamp", "symbol", "open", "high", "low", "close", "volume", "trade_count", "vwap"]

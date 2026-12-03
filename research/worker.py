@@ -32,6 +32,7 @@ from research.historical_replay import (
 from research.universes import resolve_universe
 from research.strategy_registry import validate_experiment_declaration
 from research.tier1_etf_replay import run_tier1_job
+from research.tier1_research_integrity import ENGINE as GUARDED_TIER1_ENGINE, LEGACY_ENGINE
 from research.intraday_strategy_replay import run_tournament as run_intraday_tournament
 
 
@@ -505,7 +506,7 @@ def execute_job(job_path: str | Path, data_root: str | Path, results_root: str |
                     )
 
         engine = str(job.get("engine") or "intraday_replay").strip().lower()
-        if engine == "tier1_etf_daily":
+        if engine in {LEGACY_ENGINE, GUARDED_TIER1_ENGINE}:
             update_progress({"stage": "loading_tier1_daily_data"})
             run_tier1_job(
                 job, bars_path, staging, source_sha256,

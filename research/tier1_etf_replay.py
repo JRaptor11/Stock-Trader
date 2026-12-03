@@ -42,6 +42,10 @@ from research.isolated_strategy_diagnostics import (
     build_tactical_horizon_comparisons,
 )
 from research.daily_strategy_interface import DailyStrategyRegistry, DailyStrategySpec
+from research.tier1_research_integrity import (
+    ENGINE as GUARDED_ENGINE, audit_price_basis, cash_rebalance,
+    validate_guarded_job,
+)
 from research.turning_point_cycles import (
     TURNING_POINT_CYCLE_DEFINITION,
     causal_turning_point_labels,
@@ -280,7 +284,8 @@ def _timestamp(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def load_daily_bars(path: str | Path, symbols: set[str]) -> tuple[list[str], dict[str, dict[str, dict[str, float]]]]:
+def load_daily_bars(path: str | Path, symbols: set[str], *,
+                    daily_only: bool = False) -> tuple[list[str], dict[str, dict[str, dict[str, float]]]]:
     """Load daily bars or aggregate intraday bars into one OHLC row per UTC date."""
     aggregated: dict[tuple[str, str], dict[str, float]] = {}
     with Path(path).open("r", newline="", encoding="utf-8-sig") as handle:
@@ -298,6 +303,8 @@ def load_daily_bars(path: str | Path, symbols: set[str]) -> tuple[list[str], dic
             if current is None:
                 aggregated[key] = {**values, "first_ts": ts.timestamp(), "last_ts": ts.timestamp()}
             else:
+                if daily_only:
+                    raise ValueError(f"guarded historical data requires one daily bar: {symbol} {day}")
                 current["high"] = max(current["high"], values["high"])
                 current["low"] = min(current["low"], values["low"])
                 if ts.timestamp() < current["first_ts"]:
@@ -1215,14 +1222,27 @@ def _period_metrics(daily: list[dict], initial: float, start: str | None, end: s
 
 
 def _simulate(name: str, dates: list[str], bars: dict, config: Tier1Config,
-              cost_bps: float, scored_start: str, target_function=None) -> tuple[list[dict], list[dict]]:
+              cost_bps: float, scored_start: str, target_function=None, *,
+              cash_only: bool = False) -> tuple[list[dict], list[dict]]:
     target_function = target_function or _targets
     symbols = resolve_universe(config.universe_name); histories = MarketHistories(symbols)
     cash = config.initial_cash; shares: dict[str, float] = {}; pending = None; daily=[]; trades=[]; previous_day=None
     panic_guard_active: bool | None = None
     for index, day in enumerate(dates):
         today=bars[day]
-        if pending is not None:
+        unfilled_buy_notional = 0.0
+        if pending is not None and cash_only:
+            cash, shares, fills, unfilled_buy_notional = cash_rebalance(
+                cash, shares, {s: row["open"] for s, row in today.items()},
+                pending, cost_bps, config.no_trade_band,
+            )
+            trades.extend(
+                {"date": day, "strategy": name, "symbol": symbol, "notional": notional,
+                 "cost": fee, "cost_bps": cost_bps}
+                for symbol, notional, fee in fills
+            )
+            pending = None
+        elif pending is not None:
             equity_open = cash + sum(shares.get(s,0)*today.get(s,{"open":0})["open"] for s in shares)
             desired = {s: equity_open*w for s,w in pending.items() if s in today}
             current = {s: shares.get(s,0)*today.get(s,{"open":0})["open"] for s in set(shares)|set(desired)}
@@ -1243,6 +1263,8 @@ def _simulate(name: str, dates: list[str], bars: dict, config: Tier1Config,
         equity=cash+sum(quantity*today.get(symbol,{"close":0})["close"] for symbol,quantity in shares.items())
         if day >= scored_start:
             daily.append({"date":day,"strategy":name,"cost_bps":cost_bps,"equity":equity,"cash":cash,"positions":len(shares)})
+            if cash_only:
+                daily[-1]["unfilled_buy_notional"] = unfilled_buy_notional
             scheduled_rebalance = _rebalance_day(
                 day, previous_day, _strategy_rebalance_frequency(name, config)
             )
@@ -1594,8 +1616,29 @@ def run_tier1_job(job: dict, bars_path: Path, archive_path: Path, source_sha256:
     artifact_profile = str(job.get("artifact_profile") or "full")
     if artifact_profile not in ARTIFACT_PROFILES:
         raise ValueError(f"unsupported Tier 1 artifact profile: {artifact_profile}")
+    basis = validate_guarded_job(job)
+    guarded = basis is not None
     config=config_from_job(job); universe=resolve_universe(config.universe_name); symbols=set(universe)
-    raw_dates,bars=load_daily_bars(bars_path,symbols)
+    if guarded:
+        if source_sha256.lower() != job["dataset_sha256"]["bars_csv"].lower():
+            raise ValueError("guarded historical bars SHA-256 does not match the job declaration")
+        costs = config.cost_ladder_bps
+        if (not math.isfinite(config.initial_cash) or not 0 <= config.no_trade_band < 1
+                or not costs or any(not 0 <= cost < 10000 for cost in costs)
+                or len(set(costs)) != len(costs) or config.primary_cost_bps not in costs):
+            raise ValueError("invalid guarded historical cash, band, or cost ladder")
+    raw_dates,bars=load_daily_bars(bars_path,symbols,daily_only=guarded)
+    integrity = None
+    if guarded:
+        if progress_callback:
+            progress_callback({"stage": "checking_historical_price_basis"})
+        integrity = {
+            "price_basis": audit_price_basis(raw_dates, bars, universe, basis),
+            "fill_policy": "cash-only; sell first; prorate eligible buys net of fees",
+            "forward_ledger_eligible": False,
+            "broker_orders_enabled": False,
+            "paths": [],
+        }
     dates,coverage=_validated_calendar(raw_dates,bars,universe,config)
     scored_start=coverage["scored_start"]
     # Full daily histories at every cost dominated peak memory for larger
@@ -1611,7 +1654,13 @@ def run_tier1_job(job: dict, bars_path: Path, archive_path: Path, source_sha256:
     all_daily=[]; all_trades=[]; scorecards=[]; period_scorecards=[]
     tasks=[(s,c) for c in config.cost_ladder_bps for s in config.strategy_names]
     for index,(strategy,cost) in enumerate(tasks,1):
-        daily,trades=_simulate(strategy,dates,bars,config,float(cost),scored_start); metrics=_metrics(daily,config.initial_cash)
+        daily,trades=_simulate(strategy,dates,bars,config,float(cost),scored_start,cash_only=guarded); metrics=_metrics(daily,config.initial_cash)
+        if integrity is not None:
+            integrity["paths"].append({
+                "strategy": strategy, "cost_bps": float(cost),
+                "minimum_cash": min(row["cash"] for row in daily),
+                "cash_scaled_sessions": sum(row["unfilled_buy_notional"] > 1e-8 for row in daily),
+            })
         _append_csv(all_daily_path, daily)
         _append_csv(cost_daily_paths[float(cost)], daily)
         if float(cost) == float(config.primary_cost_bps):
@@ -1816,6 +1865,10 @@ def run_tier1_job(job: dict, bars_path: Path, archive_path: Path, source_sha256:
         "promotion_effect": "diagnostic only",
     }
     manifest["artifact_profile"] = artifact_profile
+    if integrity is not None:
+        manifest["engine"] = GUARDED_ENGINE
+        manifest["research_integrity"] = integrity
+        manifest["execution_semantics"] += "; cash-only execution with fees reserved"
     archive_path.parent.mkdir(parents=True,exist_ok=True)
     with zipfile.ZipFile(archive_path,"w",zipfile.ZIP_DEFLATED,compresslevel=1) as bundle:
         bundle._artifact_allowlist = ARTIFACT_PROFILES[artifact_profile]
