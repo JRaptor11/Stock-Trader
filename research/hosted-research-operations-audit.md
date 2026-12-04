@@ -47,6 +47,21 @@ audit does not authorize trading and does not change strategy parameters.
 5. **Idle memory was opaque.** Authenticated runtime diagnostics now expose
    whole-cgroup current/limit/percentage data and Linux memory-event counters.
 
+## Recovery-aware status checks
+
+- The public health route exposes the current coordinator restore phase and its
+  elapsed time without hitting R2. The authenticated runtime diagnostics record
+  individual durations for restoring statuses, jobs, and audit files,
+  validating audit anchors, and recovering interrupted jobs. Restore categories
+  separate listing and download time and count downloaded and missing objects.
+- A job that is not yet visible returns `503` with `Retry-After` while the
+  coordinator restores or reports a recovery error. Already restored status
+  records remain readable. A missing ID returns `404` once recovery is complete.
+  Do not retry or duplicate a job on the strength of a recovery-time miss.
+- While recovery is incomplete, runtime diagnostics show the active phase
+  without scanning the partial audit or making additional R2 usage requests.
+  The telemetry does not shorten startup or bypass any readiness checks.
+
 ## Existing controls verified
 
 - Research runs in a subprocess and only one job runs at a time.

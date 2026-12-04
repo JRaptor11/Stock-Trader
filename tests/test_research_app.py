@@ -15,7 +15,7 @@ try:
     from research.app import (
         app, health, runtime, runtime_diagnostics, _deprioritize_worker,
         DatasetAmbiguityError, _health_egress_usage, _restore_dataset,
-        _upload_status_snapshot, _validate_restored_audit_state,
+        _upload_status_snapshot, _validate_restored_audit_state, _restore_durable_state,
         require_coordinator_ready,
     )
 except ImportError:
@@ -69,13 +69,31 @@ class HealthResponsivenessTests(unittest.TestCase):
 
     def test_authenticated_runtime_diagnostics_contains_slow_fields(self):
         store=_EgressStore()
-        with patch.object(runtime,"store",store),patch(
+        with patch.object(runtime,"store",store),patch.object(runtime,"coordinator_ready",True),patch(
                 "research.app._queued_job_count",return_value=2):
             payload=runtime_diagnostics()
         self.assertEqual(2,payload["queued_jobs"])
         self.assertEqual(123,payload["r2_egress"]["used_bytes"])
         self.assertRegex(payload["python_version"], r"^\d+\.\d+\.\d+")
         self.assertTrue(payload["python_implementation"])
+
+    def test_runtime_diagnostics_do_not_race_partial_restore(self):
+        store = _EgressStore()
+        with patch.object(runtime, "store", store), patch.object(runtime, "coordinator_ready", False), \
+                patch.object(runtime, "restore_error", None), patch.object(runtime, "_restore_phases", {}), \
+                patch("research.app.audit_integrity_summary", side_effect=AssertionError("premature audit read")), \
+                patch("research.app._queued_job_count", side_effect=AssertionError("premature queue scan")):
+            with runtime.restore_phase("restore_jobs") as progress:
+                progress.update(objects_expected=10, objects_downloaded=2)
+                payload = runtime_diagnostics()
+                public = health()
+            self.assertEqual("restoring", payload["experiment_audit"]["status"])
+            self.assertIsNone(payload["queued_jobs"])
+            self.assertIsNone(payload["r2_egress"])
+            self.assertEqual(2, payload["coordinator_restore"]["active"]["objects_downloaded"])
+            self.assertEqual("restore_jobs", public["coordinator_restore_phase"])
+            self.assertNotIn("coordinator_restore", public)
+            self.assertEqual(0, store.calls)
 
     def test_posix_worker_is_deprioritized(self):
         process=type("Process",(),{"pid":42})()
@@ -141,6 +159,51 @@ class _AmbiguousDatasetStore:
 
 @unittest.skipIf(_upload_status_snapshot is None, "FastAPI dependencies are not installed")
 class AuditRecoveryTests(unittest.TestCase):
+    def test_restore_times_each_category_and_retains_audit_validation(self):
+        calls = []
+        class Store:
+            durable = True
+            def list_keys(self, prefix):
+                calls.append(("list", prefix))
+                return {"status/": ["status/a.status.json", "status/notes.txt"],
+                        "jobs/": ["jobs/a.json", "jobs/b.json"],
+                        "audit/": ["audit/trial-ledger.jsonl", "audit/ignored.jsonl"]}[prefix]
+            def download_file(self, key, target):
+                calls.append(("download", key))
+                return key != "jobs/b.json"
+        def validate():
+            calls.append(("validate", None))
+        with patch.object(runtime, "store", Store()), patch.object(runtime, "_restore_phases", {}), \
+                patch.object(runtime, "_restore_active", None), \
+                patch("research.app._validate_restored_audit_state", side_effect=validate):
+            _restore_durable_state()
+            summary = runtime.restore_diagnostics()
+        self.assertEqual([
+            ("list", "status/"), ("download", "status/a.status.json"),
+            ("list", "jobs/"), ("download", "jobs/a.json"), ("download", "jobs/b.json"),
+            ("list", "audit/"), ("download", "audit/trial-ledger.jsonl"), ("validate", None),
+        ], calls)
+        phases = summary["phases"]
+        self.assertIsNone(summary["active"])
+        self.assertEqual({"restore_statuses", "restore_jobs", "restore_audit", "validate_audit"}, set(phases))
+        self.assertEqual(2, phases["restore_jobs"]["objects_expected"])
+        self.assertEqual(1, phases["restore_jobs"]["objects_downloaded"])
+        self.assertEqual(1, phases["restore_jobs"]["objects_missing"])
+        self.assertGreaterEqual(phases["restore_jobs"]["listing_seconds"], 0)
+        self.assertGreaterEqual(phases["restore_jobs"]["download_seconds"], 0)
+        self.assertEqual("complete", phases["validate_audit"]["status"])
+
+    def test_audit_failure_is_recorded_and_still_propagates(self):
+        store = type("LocalOnly", (), {"durable": False})()
+        with patch.object(runtime, "store", store), patch.object(runtime, "_restore_phases", {}), \
+                patch.object(runtime, "_restore_active", None), \
+                patch("research.app._validate_restored_audit_state", side_effect=RuntimeError("test failure")):
+            with self.assertRaisesRegex(RuntimeError, "test failure"):
+                _restore_durable_state()
+            summary = runtime.restore_diagnostics()
+        self.assertIsNone(summary["active"])
+        self.assertEqual("failed", summary["phases"]["validate_audit"]["status"])
+
     def test_job_anchor_rejects_valid_prefix_rollback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -179,6 +242,37 @@ class AuditRecoveryTests(unittest.TestCase):
 @unittest.skipIf(TestClient is None, "FastAPI test dependencies are not installed")
 class ResearchAppTests(unittest.TestCase):
     token = "test-research-token-at-least-24-characters"
+
+    def test_job_lookup_distinguishes_startup_miss_restored_record_and_real_miss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._check_job_lookup_recovery(Path(directory))
+
+    def _check_job_lookup_recovery(self, root):
+        # Exercise the API during an intentionally controlled partial restore,
+        # rather than waiting for a real R2 or launching a worker.
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        auth = {"Authorization": f"Bearer {self.token}"}
+        (root / "loaded.status.json").write_text(
+            json.dumps({"job_id": "loaded", "status": "complete"}), encoding="utf-8")
+        with patch.object(runtime, "api_token", self.token), patch.object(runtime, "results_root", root), \
+                patch.object(runtime, "coordinator_ready", False), patch.object(runtime, "restore_error", None):
+            self.assertEqual(401, client.get("/api/jobs/missing").status_code)
+            pending = client.get("/api/jobs/missing", headers=auth)
+            self.assertEqual(503, pending.status_code)
+            self.assertEqual("10", pending.headers["Retry-After"])
+            self.assertIn("still in progress", pending.json()["detail"])
+            loaded = client.get("/api/jobs/loaded", headers=auth)
+            self.assertEqual(200, loaded.status_code)
+            self.assertEqual("complete", loaded.json()["status"])
+            with patch.object(runtime, "restore_error", "test restore failure"):
+                failed = client.get("/api/jobs/missing", headers=auth)
+                self.assertEqual(503, failed.status_code)
+                self.assertIn("recovery failed", failed.json()["detail"])
+            with patch.object(runtime, "coordinator_ready", True):
+                missing = client.get("/api/jobs/missing", headers=auth)
+                self.assertEqual(404, missing.status_code)
+                self.assertNotIn("Retry-After", missing.headers)
 
     def test_guarded_job_missing_basis_is_rejected_before_dataset_binding(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -235,6 +329,12 @@ class ResearchAppTests(unittest.TestCase):
                 self.assertEqual(client.head("/api/public/uptime-health").status_code, 200)
                 self.assertEqual(client.get("/api/jobs").status_code, 401)
                 headers = {"Authorization": f"Bearer {self.token}"}
+                runtime_report = client.get("/api/diagnostics/runtime", headers=headers)
+                self.assertEqual(200, runtime_report.status_code)
+                restore = runtime_report.json()["coordinator_restore"]
+                self.assertIsNone(restore["active"])
+                self.assertEqual({"validate_audit", "recover_interrupted_job"}, set(restore["phases"]))
+                self.assertTrue(all(step["status"] == "complete" for step in restore["phases"].values()))
                 uploaded = client.put(
                     "/api/datasets/bars.csv", content=self._bars(), headers=headers,
                 )

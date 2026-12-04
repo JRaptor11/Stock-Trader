@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -79,6 +79,8 @@ class ResearchRuntime:
         self.startup_duration_seconds: float | None = None
         self.coordinator_ready = False
         self.restore_error: str | None = None
+        self._restore_active: tuple[str, float, dict] | None = None
+        self._restore_phases: dict[str, dict] = {}
         self.shadow_coordinator = None
 
     def initialize(self) -> None:
@@ -110,14 +112,54 @@ class ResearchRuntime:
         self._storage_usage_cache = None
         self._health_egress_cache = None
         self._dataset_digest_cache = {}
+        self.startup_completed_at = None
+        self.startup_duration_seconds = None
         self.coordinator_ready = False
         self.restore_error = None
+        self._restore_active = None
+        self._restore_phases = {}
         self.shadow_coordinator = None
         if len(self.api_token) < 24:
             raise RuntimeError("RESEARCH_API_TOKEN must contain at least 24 characters")
         for path in (self.data_root, self.job_root, self.results_root, self.audit_root):
             path.mkdir(parents=True, exist_ok=True)
         self.store = artifact_store_from_env()
+
+    @contextmanager
+    def restore_phase(self, name: str):
+        """Track only fixed-size timing/count data; never issue storage calls."""
+        started = time.monotonic()
+        progress: dict = {}
+        self._restore_active = (name, started, progress)
+        outcome = "failed"
+        try:
+            yield progress
+            outcome = "complete"
+        finally:
+            self._restore_phases = {
+                **self._restore_phases,
+                name: {**progress, "status": outcome,
+                       "duration_seconds": round(time.monotonic() - started, 3)},
+            }
+            self._restore_active = None
+
+    def restore_phase_status(self) -> tuple[str | None, float | None]:
+        active = self._restore_active
+        if active is None:
+            return None, None
+        name, started, _ = active
+        return name, round(time.monotonic() - started, 3)
+
+    def restore_diagnostics(self) -> dict:
+        active = self._restore_active
+        return {
+            "active": (
+                {"name": active[0], "elapsed_seconds": round(time.monotonic() - active[1], 3),
+                 **active[2]}
+                if active else None
+            ),
+            "phases": self._restore_phases,
+        }
 
     @property
     def trial_ledger_path(self) -> Path:
@@ -156,7 +198,8 @@ async def lifespan(_app: FastAPI):
     def restore_and_recover() -> None:
         try:
             _restore_durable_state()
-            _recover_interrupted_job()
+            with runtime.restore_phase("recover_interrupted_job"):
+                _recover_interrupted_job()
             runtime.coordinator_ready = True
         except Exception as exc:
             runtime.restore_error = f"{type(exc).__name__}: {exc}"
@@ -168,12 +211,13 @@ async def lifespan(_app: FastAPI):
             runtime.startup_completed_at = datetime.now(timezone.utc).isoformat()
             logging.info(
                 "Research state recovery finished duration_seconds=%s ready=%s "
-                "commit=%s branch=%s service_id=%s instance_id=%s deploy_id=%s",
+                "commit=%s branch=%s service_id=%s instance_id=%s deploy_id=%s phases=%s",
                 runtime.startup_duration_seconds, runtime.coordinator_ready,
                 os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT"),
                 os.getenv("RENDER_GIT_BRANCH") or os.getenv("GIT_BRANCH"),
                 os.getenv("RENDER_SERVICE_ID"), os.getenv("RENDER_INSTANCE_ID"),
                 os.getenv("RENDER_DEPLOY_ID"),
+                json.dumps(runtime.restore_diagnostics()["phases"], separators=(",", ":")),
             )
 
     # R2 recovery previously blocked the ASGI lifespan for roughly 100 seconds,
@@ -293,6 +337,7 @@ def _upload_status_snapshot(
 @app.api_route("/api/public/uptime-health", methods=["GET", "HEAD"])
 def health() -> dict:
     """Constant-time readiness response with no filesystem or network access."""
+    restore_phase, restore_phase_seconds = runtime.restore_phase_status()
     return {
         "status": "ok",
         "service_mode": "historical_research",
@@ -303,6 +348,8 @@ def health() -> dict:
         "durable_storage_configured": bool(runtime.store and runtime.store.durable),
         "coordinator_ready": runtime.coordinator_ready,
         "restore_error": runtime.restore_error,
+        "coordinator_restore_phase": restore_phase,
+        "coordinator_restore_phase_seconds": restore_phase_seconds,
         "process_started_at": PROCESS_STARTED_AT,
         "process_uptime_seconds": round(time.monotonic() - PROCESS_STARTED_MONOTONIC, 3),
         "startup_completed_at": runtime.startup_completed_at,
@@ -333,18 +380,29 @@ def _health_egress_usage() -> dict | None:
 @app.get("/api/diagnostics/runtime", dependencies=[Depends(require_token)])
 def runtime_diagnostics() -> dict:
     """Potentially slower operational diagnostics kept off the health path."""
-    try:
-        audit = audit_integrity_summary(
-            trial_ledger=runtime.trial_ledger_path,
-            holdout_registry=runtime.holdout_registry_path,
-        )
-    except AuditIntegrityError as exc:
-        audit = {"status": "invalid", "error": str(exc)}
+    health_snapshot = health()
+    ready = health_snapshot["coordinator_ready"]
+    queued_jobs = egress = None
+    if ready:
+        try:
+            audit = audit_integrity_summary(
+                trial_ledger=runtime.trial_ledger_path,
+                holdout_registry=runtime.holdout_registry_path,
+            )
+        except AuditIntegrityError as exc:
+            audit = {"status": "invalid", "error": str(exc)}
+        queued_jobs = _queued_job_count()
+        egress = _health_egress_usage()
+    else:
+        # A partially restored audit/queue is not authoritative. Do not race
+        # startup with additional R2 requests or report an artificial audit break.
+        audit = {"status": "recovery_failed" if runtime.restore_error else "restoring"}
     return {
-        **health(),
-        "queued_jobs": _queued_job_count(),
+        **health_snapshot,
+        "coordinator_restore": runtime.restore_diagnostics(),
+        "queued_jobs": queued_jobs,
         "storage_budget_bytes": runtime.storage_budget_bytes,
-        "r2_egress": _health_egress_usage(),
+        "r2_egress": egress,
         "experiment_audit": audit,
         **cgroup_memory_snapshot(),
     }
@@ -580,22 +638,32 @@ def _classify_failure(exc: Exception, status_payload: dict) -> tuple[bool, str]:
 
 
 def _restore_durable_state() -> None:
-    if not runtime.store.durable:
-        _validate_restored_audit_state()
-        return
-    for key in runtime.store.list_keys("status/"):
-        if key.endswith(".status.json"):
-            runtime.store.download_file(key, runtime.results_root / Path(key).name)
-    for key in runtime.store.list_keys("jobs/"):
-        if key.endswith(".json"):
-            runtime.store.download_file(key, runtime.job_root / Path(key).name)
-    for key in runtime.store.list_keys("audit/"):
-        if key in {"audit/trial-ledger.jsonl", "audit/holdout-registry.jsonl"}:
-            runtime.store.download_file(key, runtime.audit_root / Path(key).name)
+    def restore_objects(name: str, prefix: str, root: Path, include) -> None:
+        with runtime.restore_phase(name) as progress:
+            listed_at = time.monotonic()
+            keys = [key for key in runtime.store.list_keys(prefix) if include(key)]
+            progress.update(objects_expected=len(keys), objects_downloaded=0, objects_missing=0,
+                            listing_seconds=round(time.monotonic() - listed_at, 3))
+            transfer_started = time.monotonic()
+            try:
+                for key in keys:
+                    downloaded = runtime.store.download_file(key, root / Path(key).name)
+                    count = "objects_downloaded" if downloaded else "objects_missing"
+                    progress[count] += 1
+            finally:
+                progress["download_seconds"] = round(time.monotonic() - transfer_started, 3)
+
+    if runtime.store.durable:
+        restore_objects("restore_statuses", "status/", runtime.results_root,
+                        lambda key: key.endswith(".status.json"))
+        restore_objects("restore_jobs", "jobs/", runtime.job_root, lambda key: key.endswith(".json"))
+        restore_objects("restore_audit", "audit/", runtime.audit_root,
+                        lambda key: key in {"audit/trial-ledger.jsonl", "audit/holdout-registry.jsonl"})
     # A corrupt chain and a valid-but-older prefix both prevent the
     # coordinator from accepting work.  Read-only health remains available
     # with the exact recovery error, matching the existing fail-closed startup.
-    _validate_restored_audit_state()
+    with runtime.restore_phase("validate_audit"):
+        _validate_restored_audit_state()
 
 
 def _validate_restored_audit_state() -> dict:
@@ -1230,7 +1298,16 @@ def list_jobs() -> list[dict]:
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])
 def job_status(job_id: str) -> dict:
-    return _status(_safe_name(job_id))
+    name = _safe_name(job_id)
+    ready_at_lookup = runtime.coordinator_ready
+    try:
+        return _status(name)
+    except HTTPException as exc:
+        if exc.status_code != 404 or ready_at_lookup:
+            raise
+        require_coordinator_ready()
+        # Restore completed between the miss and the readiness check.
+        return _status(name)
 
 
 @app.get("/api/jobs/{job_id}/download", dependencies=[Depends(require_token)])
